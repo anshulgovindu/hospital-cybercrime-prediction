@@ -20,8 +20,7 @@ from common import write_report
 from config import (INTERIM, LABEL_HORIZONS, PANEL_END, PANEL_START, PROCESSED,
                     RECOVERY_MONTHS, TRAIN_END, VALID_END)
 
-MONTH = pd.offsets.MonthBegin()
-
+STATS = {}
 
 def month_start(s: pd.Series) -> pd.Series:
     return pd.to_datetime(s).dt.to_period("M").dt.to_timestamp()
@@ -140,13 +139,14 @@ def add_history(p: pd.DataFrame, ev: pd.DataFrame) -> pd.DataFrame:
     return p
 
 
-def rolling_lag_sum(p_keys: pd.DataFrame, counts: pd.DataFrame, key: str, col: str,
+def rolling_lag_sum(p_keys: pd.DataFrame, counts: pd.DataFrame, key, col: str,
                     lags: range) -> np.ndarray:
-    """Sum of counts[col] for the same key over months t-lag for lag in lags."""
+    """Sum of counts[col] for the same key(s) over months t-lag for lag in lags."""
+    keys = [key] if isinstance(key, str) else list(key)
     total = np.zeros(len(p_keys))
     for j in lags:
-        tgt = p_keys[[key]].assign(month=p_keys["month"] - pd.DateOffset(months=j))
-        total += tgt.merge(counts[[key, "month", col]], on=[key, "month"], how="left")[col] \
+        tgt = p_keys[keys].assign(month=p_keys["month"] - pd.DateOffset(months=j))
+        total += tgt.merge(counts[keys + ["month", col]], on=keys + ["month"], how="left")[col] \
             .fillna(0).values
     return total
 
@@ -166,10 +166,17 @@ def add_peer(p: pd.DataFrame, ev: pd.DataFrame) -> pd.DataFrame:
     st_c = e.groupby(["state", "month"]).size().rename("n").reset_index()
     p["state_peer_attacks_6m"] = rolling_lag_sum(p[["state", "month"]], st_c, "state", "n", lags) - self6
 
+        # system totals per month (all hospitals in the system)
     sys_c = e.dropna(subset=["system_id"]).groupby(["system_id", "month"]).size() \
              .rename("n").reset_index()
-    sysv = rolling_lag_sum(p[["system_id", "month"]].fillna({"system_id": "__none__"}),
-                           sys_c, "system_id", "n", lags) - self6
+    # the hospital's OWN attacks, counted in the same system buckets as sys_c
+    self_sys_c = e.dropna(subset=["system_id"]).groupby(["ccn", "system_id", "month"]).size() \
+                  .rename("n").reset_index()
+    # "__none__" keeps hospitals with no system from matching NaN keys
+    p_sys = p[["ccn", "system_id", "month"]].fillna({"system_id": "__none__"})
+    self_sys6 = rolling_lag_sum(p_sys, self_sys_c, ["ccn", "system_id"], "n", lags)
+    sysv = rolling_lag_sum(p_sys, sys_c, "system_id", "n", lags) - self_sys6
+    STATS["n_neg_sys"] = int((sysv < 0).sum()) 
     p["system_peer_attacks_6m"] = np.where(p.system_id.notna(), np.clip(sysv, 0, None), 0)
     p["state_peer_attacks_6m"] = np.clip(p["state_peer_attacks_6m"], 0, None)
     return p
@@ -275,6 +282,8 @@ def main():
         "",
         "overall positive rate (eligible rows):",
         elig[[c for c in p if c.startswith("y_")]].mean().round(5).to_string(),
+        "",
+        f"system peer counts that were negative before clipping: {STATS.get('n_neg_sys', 0):,}",
     ]
     write_report("s06_panel.txt", "\n".join(rep))
 

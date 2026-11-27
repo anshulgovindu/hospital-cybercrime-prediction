@@ -52,9 +52,7 @@ def read_snapshot(folder) -> pd.DataFrame:
     csvs = [p for p in folder.glob("*.csv")]
     if len(csvs) != 1:
         raise ValueError(f"{folder}: expected exactly one CSV, found {len(csvs)}")
-    header = pd.read_csv(csvs[0], nrows=0, encoding="latin1").columns
-    use = [c for c in POS_COLS if c in header]
-    df = pd.read_csv(csvs[0], usecols=use, dtype=str, encoding="latin1")
+    df = pd.read_csv(csvs[0], usecols=lambda c: c in POS_COLS, dtype=str, encoding="latin1")
     df = df.rename(columns=POS_COLS).reindex(columns=list(POS_COLS.values()))
     df["category"] = df["category"].str.strip().str.zfill(2)
     df["subtype_cd"] = df["subtype_cd"].str.strip().str.zfill(2)
@@ -72,7 +70,7 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     df["ownership"] = df["control_cd"].map(OWNERSHIP_MAP)
     df["ownership_group"] = df["ownership"].map(OWNERSHIP_GROUP)
     df["teaching"] = df["teaching_cd"].str.strip().map(TEACHING_MAP)
-    df["rural"] = (df["urban_rural"].str.strip() == "R").astype("Int8")
+    df["rural"] = df["urban_rural"].str.strip().map({"R": 1, "U": 0}).astype("Int8")
     for c in ["beds_certified", "beds_total", "resident_physicians", "chow_count"]:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     for c in ["termination_dt", "participation_dt", "chow_dt"]:
@@ -104,11 +102,11 @@ def main():
                  "cross_ref_ccn"]].copy()
     hosp["first_snapshot"] = first_seen
     hosp["last_snapshot"] = last["snapshot_date"]
-    hosp["open_date"] = hosp["participation_dt"]
+    hosp["open_date"] = hosp["participation_dt"].fillna(hosp["first_snapshot"])
     # Close date: termination date if the latest snapshot shows the hospital
     # as terminated; if the date is missing use the last snapshot where it
     # was still active (or its first snapshot if it never was).
-    terminated = hosp["termination_cd"] != "00"
+    terminated = hosp["termination_cd"].notna() & (hosp["termination_cd"] != "00")
     fallback = last_active.reindex(hosp.index).fillna(hosp["first_snapshot"])
     hosp["close_date"] = pd.NaT
     hosp.loc[terminated, "close_date"] = hosp.loc[terminated, "termination_dt"].fillna(
@@ -133,6 +131,10 @@ def main():
         f"  closed/terminated during window: {hosp.close_date.notna().sum():,}",
         f"  open at latest snapshot: {hosp.close_date.isna().sum():,}",
         f"distinct names used for matching: {len(names):,}",
+        f"",
+        f"missing termination code: {hosp.termination_cd.isna().sum():,}",
+        f"missing urban/rural indicator: {last.loc[hosp.ccn, 'rural'].isna().sum():,}",
+        f"missing participation date (open_date from first snapshot): {hosp.participation_dt.isna().sum():,}",
     ]
     write_report("s01_hospitals.txt", "\n".join(rep))
 

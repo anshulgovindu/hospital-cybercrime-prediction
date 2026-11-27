@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz, process
 
-from common import is_generic, write_report
+from common import is_generic, normalize_name, write_report
 from config import (DEDUP_WINDOW_DAYS, INTERIM, MANUAL, MATCH_AUTO_ACCEPT,
                     MATCH_AUTO_ACCEPT_NO_STATE, MATCH_MIN_MARGIN, MATCH_REVIEW_MIN, PROCESSED)
 
@@ -48,7 +48,7 @@ def load_reference():
                             columns=["ccn", "fy_bgn_dt", "fy_end_dt", "system_id", "system_name"])
     members = hcris.dropna(subset=["system_id"])
     members = members[members.ccn.isin(hosp.ccn)].merge(hosp[["ccn", "state"]], on="ccn")
-    from common import normalize_name
+    
     sysn = members.dropna(subset=["system_name"]).copy()
     sysn["name_norm"] = sysn["system_name"].map(normalize_name)
     sys_names = (sysn.groupby(["system_id", "name_norm"])
@@ -70,7 +70,7 @@ def best_matches(variants, cand_names: pd.Series, cand_ids: pd.Series, k=3):
                        [n.replace(" ", "") for n in names], scorer=fuzz.ratio, workers=-1)
     best = np.maximum(m, m2).max(axis=0)
     s = pd.DataFrame({"id": cand_ids.values, "name": cand_names.values, "score": best})
-    s = s.sort_values("score", ascending=False).drop_duplicates("id").head(k)
+    s = s.sort_values("score", ascending=False, kind="stable").drop_duplicates("id").head(k)
     return list(s.itertuples(index=False, name=None))
 
 
@@ -133,7 +133,9 @@ def update_review_file(review_rows: pd.DataFrame) -> pd.DataFrame:
 
 def expand_system_links(links, members, hosp):
     """A system-level match links the incident to member hospitals at that date
-    (OCR: members in the breach's state; ransomware.live: all members)."""
+    (OCR: members in the breach's state; ransomware.live: all members). 
+    Incidents with no known state produce no system-level links, because expanding
+    them to every member of a large system creates many false links."""
     sys_links = links[links.candidate_type == "system"]
     if sys_links.empty:
         return links.iloc[0:0].assign(ccn=pd.Series(dtype=str))
@@ -141,7 +143,7 @@ def expand_system_links(links, members, hosp):
                         left_on="candidate_id", right_on="system_id", suffixes=("", "_hosp"))
     year = pd.Timedelta(days=365)
     m = m[(m.event_date_est >= m.fy_bgn_dt - year) & (m.event_date_est <= m.fy_end_dt + year)]
-    m = m[m.incident_state.isna() | (m.incident_state == m.state)]
+    m = m[m.incident_state.notna() & (m.incident_state == m.state)]
     return m.drop_duplicates(["incident_id", "ccn"])
 
 
@@ -212,6 +214,10 @@ def main():
     manual_ok["candidate_type"] = manual_ok["candidate_type"].replace("", "facility").fillna("facility")
     manual_ok.loc[manual_ok.candidate_type == "facility", "candidate_id"] = \
         manual_ok.loc[manual_ok.candidate_type == "facility", "candidate_id"].str.zfill(6)
+    bad = manual_ok.candidate_id.isna() | manual_ok.candidate_id.str.strip().eq("")
+    if bad.any():
+        print(f"  warning: {int(bad.sum())} manual rows with no candidate_id were ignored")
+    manual_ok = manual_ok[~bad]
     links = pd.concat([accepted, manual_ok], ignore_index=True).merge(info, on="incident_id")
 
     fac = links[links.candidate_type == "facility"].assign(ccn=lambda d: d.candidate_id,
@@ -244,6 +250,8 @@ def main():
         f"  ransomware/extortion events: {int(events.is_ransomware.sum()):,}",
         "  events by estimated year:",
         events.event_date_est.dt.year.value_counts().sort_index().to_string(),
+        "",
+        f"system-level links expanded to more than one hospital: {int((sysl.groupby('incident_id').ccn.nunique() > 1).sum()):,}",
         "",
         "Matching is the main source of label error: spot-check data/interim/match_auto.csv",
         "and work through the review file before final models.",
