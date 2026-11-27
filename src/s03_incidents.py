@@ -17,9 +17,17 @@ from common import extract_states, name_variants, parse_mdy, write_report
 from config import (INTERIM, OCR_FILE, OCR_REPORT_LAG_DAYS, RANSOM_REGEX, RL_FILE,
                     RL_HEALTH_NAME_REGEX, RL_POST_LAG_DAYS)
 
+# Compute name_variants once per distinct name, then map back to every row.
+def cached_name_variants(names: pd.Series) -> pd.Series:
+    uniq = names.dropna().unique()
+    lookup = dict(zip(uniq, map(name_variants, uniq)))
+    return names.map(lookup)
+
 
 def load_ocr() -> pd.DataFrame:
     df = pd.read_csv(OCR_FILE, dtype=str)
+    if df.shape[1] != 9:
+        raise ValueError(f"OCR file has {df.shape[1]} columns, expected 9; check the export")
     # The portal export has two columns with JSF component names as headers
     df.columns = ["entity_name", "state", "entity_type", "individuals_affected",
                   "submission_date", "breach_type", "breach_location",
@@ -35,7 +43,7 @@ def load_ocr() -> pd.DataFrame:
         RANSOM_REGEX, case=False, na=False)
     df["is_provider"] = df["entity_type"].eq("Healthcare Provider")
     df["ba_present"] = df["business_associate_present"].eq("Yes")
-    df["name_variants"] = df["entity_name"].map(name_variants)
+    df["name_variants"] = cached_name_variants(df["entity_name"])
     return df.drop(columns=["submission_date", "business_associate_present"])
 
 
@@ -43,8 +51,8 @@ def load_rl() -> pd.DataFrame:
     df = pd.read_csv(RL_FILE, dtype=str)
     df["incident_id"] = ["rl_" + str(i).zfill(6) for i in range(len(df))]
     df["source"] = "ransomware_live"
-    pub = pd.to_datetime(df["published"], errors="coerce", utc=True, format="mixed")
-    disc = pd.to_datetime(df["discovered"], errors="coerce", utc=True, format="mixed")
+    pub = pd.to_datetime(df["published"], errors="coerce", utc=True, format="ISO8601")
+    disc = pd.to_datetime(df["discovered"], errors="coerce", utc=True, format="ISO8601")
     df["public_date"] = pd.concat([pub, disc], axis=1).min(axis=1).dt.tz_localize(None).dt.normalize()
     df["event_date_est"] = df["public_date"] - pd.Timedelta(days=RL_POST_LAG_DAYS)
     df["entity_name"] = df["post_title"]
@@ -57,7 +65,7 @@ def load_rl() -> pd.DataFrame:
     states = df["description"].map(extract_states)
     df["state"] = states.map(lambda s: s[0] if len(s) == 1 else pd.NA)
     df["state_candidates"] = states.map(lambda s: ",".join(s))
-    df["name_variants"] = df["entity_name"].map(name_variants)
+    df["name_variants"] = cached_name_variants(df["entity_name"])
     web = df["website"].fillna("").str.lower().str.replace(r"^https?://|^www\.|/.*$", "", regex=True)
     df["website"] = web.replace("", pd.NA)
     df["is_hacking"] = True
@@ -89,6 +97,9 @@ def main():
         f"  US healthcare posts: {len(rl_us_hc):,}   with a single inferred state: {rl_us_hc.state.notna().sum():,}",
         "  US healthcare posts by year:",
         rl_us_hc.public_date.dt.year.value_counts().sort_index().to_string(),
+        "",
+        f"  OCR submission dates not parsed: {ocr.public_date.isna().sum():,}",
+        f"  OCR individuals_affected not numeric or blank: {ocr.individuals_affected.isna().sum():,}",
     ]
     write_report("s03_incidents.txt", "\n".join(rep))
 
