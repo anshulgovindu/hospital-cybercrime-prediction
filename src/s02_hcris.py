@@ -50,14 +50,17 @@ def read_cells(path, spec: dict, numeric: bool) -> pd.DataFrame:
         mask = pc.is_in(batch.column("wksht_cd"), value_set=sheets)
         sub = batch.filter(mask)
         if sub.num_rows:
-            chunk = sub.to_pandas()
+            chunk = sub.select(["rpt_rec_num", "wksht_cd", "line_num", "clmn_num", "value"]).to_pandas()
             keep.append(chunk.merge(want, on=["wksht_cd", "line_num", "clmn_num"]))
     if not keep:
         return pd.DataFrame(columns=["rpt_rec_num"])
     long = pd.concat(keep, ignore_index=True)
     long["rpt_rec_num"] = long["rpt_rec_num"].astype("int64")
+    n_bad = 0
     if numeric:
-        long["value"] = pd.to_numeric(long["value"], errors="coerce")
+        coerced = pd.to_numeric(long["value"], errors="coerce")
+        n_bad = int((coerced.isna() & long["value"].notna() & long["value"].str.strip().ne("")).sum())
+        long["value"] = coerced
     wide = long.pivot_table(index="rpt_rec_num", columns="var", values="value",
                             aggfunc="first")
     return wide.reset_index()
@@ -115,8 +118,8 @@ def main():
     df["debt_to_assets"] = df["total_liabilities"] / df["total_assets"].where(df["total_assets"] > 0)
     df["occupancy"] = df["inpatient_days"] / df["bed_days_available"].where(df["bed_days_available"] > 0)
     for c in ["operating_margin", "total_margin"]:
-        df[c] = df[c].clip(-1, 1)          # guard against tiny denominators
-    df["days_cash_on_hand"] = df["days_cash_on_hand"].clip(-365, 3650)
+        df[c] = df[c].where(df[c].between(-1, 1)) # guard against tiny denominators
+    df["days_cash_on_hand"] = df["days_cash_on_hand"].where(df["days_cash_on_hand"].between(-365, 3650))
 
     df["system_id"] = df["home_office_chain"].str.strip().str.upper().replace("", pd.NA)
     df["system_name"] = df["home_office_name"].str.strip().str.upper()
