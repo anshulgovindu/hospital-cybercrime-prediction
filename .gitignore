@@ -16,3 +16,9 @@ reports/
 __pycache__/
 *.pyc
 data/manual/
+
+# Local modeling dependencies and outputs
+.model-deps/
+.uv-cache/
+runs/
+.venv/
